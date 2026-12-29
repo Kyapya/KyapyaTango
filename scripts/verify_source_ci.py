@@ -5,6 +5,7 @@ import json
 import math
 import re
 import time
+import urllib.error
 import urllib.request
 
 SOURCE_REPOSITORY = 'Kyapya/english-dictionary'
@@ -36,6 +37,26 @@ def require_successful_validation(revision: str, payload: dict) -> None:
         raise ValueError('Latest ordinary source validation is not successful; retaining published site')
 
 
+def _rate_limit_delay(error: urllib.error.HTTPError, fallback: int) -> float | None:
+    if error.code not in (403, 429):
+        return None
+    headers = {k.lower(): v.strip() for k, v in (error.headers or {}).items()}
+    retry = headers.get('retry-after', '')
+    exhausted = headers.get('x-ratelimit-remaining') == '0'
+    delays = []
+    if re.fullmatch(r'[0-9]{1,12}', retry):
+        delays.append(int(retry))
+    if exhausted:
+        reset = headers.get('x-ratelimit-reset', '')
+        if re.fullmatch(r'[0-9]{1,12}', reset):
+            delays.append(int(reset) - time.time() + 1)
+    if delays:
+        return max(1, *delays)
+    if error.code == 429 or exhausted or 'rate limit' in str(error.reason).lower():
+        return fallback
+    return None
+
+
 def verify_source_ci(revision: str, *, timeout: float = 300, interval: float = 10,
                      sleep=time.sleep, monotonic=time.monotonic) -> None:
     if not re.fullmatch('[0-9a-f]{40}', revision):
@@ -49,13 +70,23 @@ def verify_source_ci(revision: str, *, timeout: float = 300, interval: float = 1
                                                                'User-Agent': 'KyapyaTango-direct-source-sync'})
     deadline = monotonic() + timeout
     observed = None
+    backoff = 60
     while monotonic() < deadline:
         remaining = deadline - monotonic()
         if remaining <= 0:
             break
-        # HTTP/JSON errors remain terminal; only observed pending CI is polled.
-        with urllib.request.urlopen(request, timeout=min(30, remaining)) as response:
-            payload = json.load(response)
+        try:
+            with urllib.request.urlopen(request, timeout=min(30, remaining)) as response:
+                payload = json.load(response)
+        except urllib.error.HTTPError as error:
+            delay = _rate_limit_delay(error, backoff)
+            if delay is None or delay >= deadline - monotonic():
+                raise
+            error.close()
+            print(f'Source CI rate limited (HTTP {error.code}), retrying in {delay:.1f}s', flush=True)
+            sleep(delay)
+            backoff *= 2
+            continue
         if monotonic() >= deadline:
             break
         latest = _latest_validation(revision, payload)

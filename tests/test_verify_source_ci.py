@@ -126,8 +126,37 @@ class SourceCIWaitTests(unittest.TestCase):
             self.assertEqual(len(self.requests), 1)
             self.assertEqual(self.clock.sleeps, [])
 
-    def test_http_json_and_network_errors_are_not_retried(self):
-        for value in [urllib.error.HTTPError('url', 503, 'unavailable', {}, None),
+    def test_rate_limit_respects_both_headers_and_original_deadline(self):
+        headers = {'Retry-After': '3', 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '1010'}
+        error = urllib.error.HTTPError('url', 403, 'Forbidden', headers, None)
+        with patch('verify_source_ci.time.time', return_value=1000):
+            self.observe([error, payload(record())])
+        self.assertEqual(self.clock.sleeps, [11])
+        self.assertEqual(self.requests[1][1]['timeout'], 19)
+
+    def test_retry_after_then_failed_validation_stays_terminal(self):
+        error = urllib.error.HTTPError('url', 429, 'Too Many Requests', {'retry-after': '4'}, None)
+        with self.assertRaisesRegex(ValueError, 'not successful'):
+            self.observe([error, payload(record(conclusion='failure')), payload(record())])
+        self.assertEqual(self.clock.sleeps, [4])
+        self.assertEqual(len(self.requests), 2)
+
+    def test_rate_limit_backoff_without_usable_headers(self):
+        first = urllib.error.HTTPError('url', 403, 'rate limit exceeded', {}, None)
+        second = urllib.error.HTTPError('url', 429, 'Too Many Requests', {'Retry-After': 'bad'}, None)
+        self.observe([first, second, payload(record())], timeout=300)
+        self.assertEqual(self.clock.sleeps, [60, 120])
+
+    def test_rate_limit_cannot_extend_deadline(self):
+        error = urllib.error.HTTPError('url', 429, 'Too Many Requests', {'Retry-After': '25'}, None)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.observe([error, payload(record())], timeout=30, elapsed=5)
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(len(self.requests), 1)
+
+    def test_other_http_json_and_network_errors_are_not_retried(self):
+        for value in [urllib.error.HTTPError('url', 403, 'Forbidden', {'X-RateLimit-Remaining': '5'}, None),
+                      urllib.error.HTTPError('url', 503, 'unavailable', {}, None),
                       urllib.error.URLError('offline'), TimeoutError(), '{invalid']:
             with self.subTest(value=value), self.assertRaises((ValueError, OSError)):
                 self.observe([value, payload(record())])
